@@ -67,7 +67,8 @@ function matchFeature(text) {
   const raw = norm(text); const toks = tokenize(text);
   let best = null;
   for (const f of FEATURES) {
-    const n = f.words.filter((w) => (w.includes(' ') ? raw.includes(w) : toks.some((t) => t === w || (w.length > 4 && t.startsWith(w))))).length;
+    // a multi-word phrase is strong evidence, a single common word is weak
+    const n = f.words.reduce((sum, w) => sum + (w.includes(' ') ? (raw.includes(w) ? 2 : 0) : (toks.some((t) => t === w || (w.length > 4 && t.startsWith(w))) ? 1 : 0)), 0);
     if (n && (!best || n > best.n)) best = { f, n };
   }
   return best || null;
@@ -218,18 +219,56 @@ Rules:
 - You are an AI assistant, not a human.`;
 }
 
+// Gemma 4 on the Gemini API takes images through the Files API: upload the bytes first, then refer to the file.
+const GEMINI_UPLOAD = process.env.GEMINI_UPLOAD_URL || 'https://generativelanguage.googleapis.com/upload/v1beta';
+
+async function uploadToGemini(image, signal) {
+  const bytes = Buffer.from(image.data, 'base64');
+  const start = await fetch(`${GEMINI_UPLOAD}/files`, {
+    method: 'POST', signal,
+    headers: {
+      'x-goog-api-key': GEMINI_KEY,
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(bytes.length),
+      'X-Goog-Upload-Header-Content-Type': image.mime,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ file: { display_name: 'problem-photo' } }),
+  });
+  if (!start.ok) throw new Error(`Gemini upload start ${start.status}: ${(await start.text().catch(() => '')).slice(0, 300)}`);
+  const sessionUrl = start.headers.get('x-goog-upload-url');
+  if (!sessionUrl) throw new Error('Gemini upload: no upload session url');
+  const up = await fetch(sessionUrl, {
+    method: 'POST', signal,
+    headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
+    body: bytes,
+  });
+  const data = await up.json().catch(() => ({}));
+  if (!up.ok || !data.file?.uri) throw new Error(`Gemini upload finish ${up.status}: ${JSON.stringify(data).slice(0, 300)}`);
+  return { uri: data.file.uri, mime: image.mime };
+}
+
 async function askGemma(ctx, services, history, image, signal) {
   const contents = history.map((m, i) => {
     const parts = [{ text: i === 0 ? `${gemmaPrompt(ctx, services)}\n\nUser: ${m.content}` : m.content }];
     return { role: m.role === 'assistant' ? 'model' : 'user', parts };
   });
-  if (image) contents[contents.length - 1].parts.push({ inline_data: { mime_type: image.mime, data: image.data } });
+  if (image) {
+    const file = await uploadToGemini(image, signal);
+    // the photo goes first, then the question (same order as the Google docs example)
+    contents[contents.length - 1].parts.unshift({ file_data: { mime_type: file.mime, file_uri: file.uri } });
+  }
   const res = await fetch(`${GEMINI_BASE}/models/${GEMMA_MODEL}:generateContent`, {
     method: 'POST', signal,
     headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
     body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: 700, temperature: 0.4 } }),
   });
-  if (!res.ok) throw new Error(`Gemini API ${res.status}`);
+  if (!res.ok) {
+    // keep Google's reason in the Render logs so the next problem is visible at once
+    const why = (await res.text().catch(() => '')).slice(0, 300);
+    throw new Error(`Gemini API ${res.status}: ${why}`);
+  }
   const data = await res.json();
   const parts = data.candidates?.[0]?.content?.parts || [];
   const text = parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('\n').trim();
